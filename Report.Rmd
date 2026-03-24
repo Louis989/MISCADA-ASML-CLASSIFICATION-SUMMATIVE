@@ -1,0 +1,161 @@
+---
+title: "Classification Summative"
+output: html_notebook
+---
+
+```{r}
+install.packages("tidyverse")
+install.packages("precrec")
+install.packages("kknn")
+install.packages("ranger")
+require("tidyverse")
+require("ggplot2")
+require("skimr")
+
+```
+
+```{r}
+cardio <- readr::read_csv("https://www.maths.dur.ac.uk/users/hailiang.du/assignment_data/heart_failure.csv")
+skim(cardio)
+head(cardio)
+require(caret)
+hist(cardio$fatal_mi)
+cardio$time <- NULL
+```
+
+###NOW USE MLR3
+
+```{r}
+library(data.table)
+library(mlr3)
+library(mlr3verse)
+require(MASS)
+set.seed(42)
+
+num.feats <- c("age", "creatinine_phosphokinase", 
+               "ejection_fraction", "platelets", 
+               "serum_creatinine", "serum_sodium")
+
+cardio$fatal_mi <- as.factor(cardio$fatal_mi)
+
+cardio[num.feats] <- scale(cardio[num.feats])
+
+cardio_task <- TaskClassif$new(id="cardio",
+                               backend=cardio,
+                               target="fatal_mi",
+                               positive="1")
+
+cv5 <- rsmp("cv", folds = 5)
+cv5$instantiate(cardio_task)
+
+#define learners
+lrn_baseline <- lrn("classif.featureless", predict_type = "prob")
+lrn_logreg <- lrn("classif.log_reg", predict_type =  "prob")
+lrn_knn <- lrn("classif.kknn", predict_type = "prob")
+lrn_lda <- lrn("classif.lda", predict_type = "prob")
+lrn_cart <- lrn("classif.rpart", predict_type = "prob")
+lrn_ranger <- lrn("classif.ranger", predict_type = "prob")
+
+```
+
+```{r}
+#run cv
+res1 <- benchmark(data.table(
+  task = list(cardio_task),
+  learner = list(lrn_baseline, 
+                 lrn_logreg,
+                 lrn_knn,
+                 lrn_lda,
+                 lrn_cart,
+                 lrn_ranger),
+  resampling = list(cv5)
+  ), store_models = TRUE)
+
+#get metrics
+res1$aggregate(list(msr("classif.acc"),
+                   msr("classif.sensitivity"),
+                   msr("classif.specificity"),
+                   msr("classif.fnr"),
+                   msr("classif.auc"),
+                   msr("classif.precision"),
+                   msr("classif.bacc")))
+              
+```
+
+###Most important metric in this case is minimising the false negative rate, so that we catch as many of the potentially fatal cases as possible. rpat has the lowest fnr, so these are likely the best models. Now, tune parameters to improve them further
+
+```{r}
+lrn_cart_cv <- lrn("classif.rpart", predict_type = "prob", xval=10)
+
+res_cart_cv <- resample(cardio_task, lrn_cart_cv, cv5, store_models = TRUE)
+rpart::plotcp(res_cart_cv$learners[[5]]$model)
+
+lrn_cart_cp <- lrn("classif.rpart", predict_type = "prob", cp = 0.016)
+
+res2 <- benchmark(data.table(
+  task       = list(cardio_task),
+  learner    = list(lrn_baseline,
+                    lrn_cart,
+                    lrn_cart_cp),
+  resampling = list(cv5)
+), store_models = TRUE)
+
+res2$aggregate(list(msr("classif.ce"),
+                   msr("classif.fpr"),
+                   msr("classif.fnr")))
+```
+
+```{r}
+lrn_ranger_tuned <- lrn("classif.ranger", predict_type = "prob", num.trees=500, mtry=10, min.node.size=1)
+
+res3 <- benchmark(data.table(
+  task       = list(cardio_task),
+  learner    = list(lrn_baseline,
+                    lrn_ranger,
+                    lrn_ranger_tuned),
+  resampling = list(cv5)
+), store_models = TRUE)
+
+res3$aggregate(list(msr("classif.ce"),
+                   msr("classif.fpr"),
+                   msr("classif.fnr")))
+```
+#learn_cart_cp is the best learner, now reduce the threshold to minimise false negatives, whilst still keeping false positive rate reasonable
+
+```{r}
+res_final <- resample(cardio_task, lrn_cart_cp, cv5, store_models = TRUE)
+
+pred <- res_final$prediction()
+
+thresholds <- seq(0.05, 0.95, by = 0.01)
+
+metrics <- sapply(thresholds, function(t) {
+  pred_t <- pred$clone()
+  pred_t$set_threshold(t)
+  c(fnr = pred_t$score(msr("classif.fnr")), fpr = pred_t$score(msr("classif.fpr"))
+  )
+})
+
+metrics <- as.data.frame(t(metrics))
+colnames(metrics) <- c("fnr", "fpr")   
+metrics$threshold <- thresholds
+
+ggplot(perf, aes(threshold)) +
+  geom_line(aes(y = fnr, colour = "FNR")) +
+  geom_line(aes(y = fpr, colour = "FPR")) +
+  labs(y = "Rate", colour = "Metric")
+
+```
+#based on the graph, a threshold of approx 0.11 looks optimal:
+
+```{r}
+pred_manual <- pred$clone()
+pred_manual$set_threshold(0.12)
+
+pred_manual$score(list(
+  msr("classif.ce"),
+  msr("classif.fnr"),
+  msr("classif.fpr")
+))
+```
+
